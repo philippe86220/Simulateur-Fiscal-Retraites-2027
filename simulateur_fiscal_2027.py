@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Comparaison de l'impôt français sur les pensions de retraite.
-Version provisoire du 18 décembre 2026 — auteur : ChatGPT.
+Version provisoire du 19 décembre 2026 — auteur : ChatGPT.
 Les montants saisis et les résultats restent sur l'ordinateur.
 """
 from dataclasses import dataclass
@@ -11,7 +11,7 @@ import unittest
 ZERO = D(0)
 TAUX = tuple(map(D, ("0", "0.11", "0.30", "0.41", "0.45")))
 SEUIL_RECOUVREMENT = D(61)
-VERSION = "0.9.0 — 18/12/2026 — PROVISOIRE"
+VERSION = "0.9.2 — 19/12/2026 — PROVISOIRE"
 
 
 def arrondi(x):
@@ -95,17 +95,29 @@ def abattement_pensions(pensions, regles):
     return arrondi(min(D(regles.plafond_pensions), total))
 
 
-def impot_progressif(revenu, parts, regles):
-    """Application marginale du barème sur le quotient familial."""
+def detail_tranches(revenu, parts, regles):
+    """Quotient, fractions par tranche et impôts par part, sans arrondi."""
     quotient = max(ZERO, revenu) / parts
-    total, bas = ZERO, ZERO
+    bas, lignes = ZERO, []
     for haut, taux in zip((*regles.seuils, None), TAUX):
         borne = quotient if haut is None else min(quotient, D(haut))
-        total += max(ZERO, borne - bas) * taux
-        if haut is None or quotient <= haut:
-            break
-        bas = D(haut)
-    return total * parts
+        fraction = max(ZERO, borne - bas)
+        lignes.append((bas, haut, taux, fraction, fraction * taux))
+        if haut is not None:
+            bas = D(haut)
+    return quotient, lignes
+
+
+def impot_progressif(revenu, parts, regles):
+    """Application marginale du barème sur le quotient familial."""
+    _, lignes = detail_tranches(revenu, parts, regles)
+    return sum((ligne[4] for ligne in lignes), ZERO) * parts
+
+
+def taux_marginal(lignes):
+    """Taux de la dernière tranche effectivement atteinte par le quotient."""
+    return max((taux for _, _, taux, fraction, _ in lignes if fraction > 0),
+               default=ZERO)
 
 
 def calcul(foyer, regles):
@@ -168,6 +180,51 @@ def euros(montant, signe=False, centimes=False):
     return format(montant, fmt).replace(",", " ").replace(".", ",") + " €"
 
 
+def afficher_detail_impot(foyer, resultat, regles, nom):
+    quotient, lignes = detail_tranches(resultat.revenu_imposable, foyer.parts, regles)
+    print(f"\n--- {nom} ---")
+    print("Revenu net imposable du foyer :", euros(resultat.revenu_imposable))
+    print("Nombre de parts :", foyer.parts)
+    print("Quotient familial (revenu par part) :", euros(quotient, centimes=True))
+    tmi = taux_marginal(lignes)
+    print(f"Tranche marginale du barème sur ce quotient : {int(tmi * 100)} %")
+    print("Tranche par part".ljust(33) + "Taux".rjust(6)
+          + "Fraction / part".rjust(19) + "Impôt / part".rjust(17)
+          + "Impôt foyer".rjust(17))
+    print("-" * 92)
+    for bas, haut, taux, fraction, taxe in lignes:
+        intervalle = (f"Au-delà de {euros(bas)}" if haut is None
+                      else (f"Jusqu'à {euros(D(haut))}" if bas == 0
+                            else f"> {euros(bas)} à {euros(D(haut))}"))
+        print(intervalle.ljust(33) + f"{int(taux * 100)} %".rjust(6)
+              + euros(fraction, centimes=True).rjust(19)
+              + euros(taxe, centimes=True).rjust(17)
+              + euros(taxe * foyer.parts, centimes=True).rjust(17))
+
+    total_part = sum((ligne[4] for ligne in lignes), ZERO)
+    brut_non_plafonne = arrondi(total_part * foyer.parts)
+    correction_qf = resultat.impot_brut - brut_non_plafonne
+    apres_decote = resultat.impot_brut - resultat.decote
+    reduction_utilisee = min(foyer.reductions, apres_decote)
+    apres_reduction = apres_decote - reduction_utilisee
+    correction_seuil = apres_reduction - resultat.impot_avant_credits
+    print("Impôt par part (avant arrondi) :", euros(total_part, centimes=True))
+    print(f"Impôt du foyer après multiplication par {foyer.parts} part(s), arrondi :",
+          euros(brut_non_plafonne))
+    print("Correction du plafonnement du quotient familial :", euros(correction_qf, True))
+    print("Impôt brut après plafonnement :", euros(resultat.impot_brut))
+    print("Décote :", euros(-resultat.decote, True))
+    print("Réductions d'impôt effectivement imputées :", euros(-reduction_utilisee, True))
+    print("Effet du seuil de mise en recouvrement :", euros(-correction_seuil, True))
+    print("Impôt avant crédits :", euros(resultat.impot_avant_credits))
+    print("Crédits d'impôt :", euros(-foyer.credits, True))
+    print("IMPÔT NET :", euros(resultat.impot_net))
+    if correction_qf:
+        print("Le plafonnement peut modifier le taux marginal effectif du foyer.")
+    print("Les montants des tranches sont affichés au centime ; le total est")
+    print("calculé sans arrondis intermédiaires, puis arrondi à l'euro.")
+
+
 def afficher(foyer, protection, pas=None, avance=ZERO):
     a = calcul(foyer, REGLES_2026)
     b = calcul(foyer, REGLES_2027_SANS_BAISSE)
@@ -195,6 +252,16 @@ def afficher(foyer, protection, pas=None, avance=ZERO):
         print(titre.ljust(28) + "".join(euros(getattr(res, champ)).rjust(20)
                                         for _, res in scenarios))
     print("* Un impôt net négatif correspond à un crédit remboursable estimé.")
+    print("\nDÉTAIL DU BARÈME PROGRESSIF — POUR CHAQUE SCÉNARIO AFFICHÉ")
+    regles_par_nom = {
+        "Règles 2026": REGLES_2026,
+        "2027 sans baisse": REGLES_2027_SANS_BAISSE,
+        "2027 plafond 1000": REGLES_2027_PROJET,
+        "2027 protection": REGLES_2027_PROTEGE,
+    }
+    for nom, res in scenarios:
+        afficher_detail_impot(foyer, res, regles_par_nom[nom], nom)
+
 
     for nom, res in scenarios[2:]:
         delta = res.impot_net - b.impot_net
@@ -216,11 +283,79 @@ def afficher(foyer, protection, pas=None, avance=ZERO):
     print("La moyenne mensuelle ne prédit pas le prélèvement à la source mensuel.")
 
 
+# Taux usuels sur pensions ordinaires, à législation constante.
+# Ordre : CSG déductible, CSG non déductible, CRDS, CASA (en %).
+TAUX_SOCIAUX = {
+    "0": ("0", "0", "0", "0"),
+    "3.8": ("3.8", "0", "0.5", "0"),
+    "6.6": ("4.2", "2.4", "0.5", "0.3"),
+    "8.3": ("5.9", "2.4", "0.5", "0.3"),
+}
+
+
+def prelevements_sociaux(brut_annuel, taux_csg):
+    """Renvoie les taux et montants mensuels moyens, avant arrondi.
+    
+    Ce calcul est indépendant du revenu net imposable utilisé pour l'IR.
+    Le taux est fourni par l'utilisateur, non déterminé par le RFR.
+    """
+    brut = D(brut_annuel)
+    if not brut.is_finite() or brut < 0:
+        raise ValueError("Pension brute invalide")
+    taux = tuple(map(D, TAUX_SOCIAUX[taux_csg]))
+    mensuels = tuple(brut * t / D(1200) for t in taux)
+    return taux, mensuels
+
+
+def saisir_taux_csg():
+    while True:
+        t = input("Taux TOTAL de CSG applicable (0 / 3,8 / 6,6 / 8,3 %) : ").strip().replace(",", ".")
+        if t in TAUX_SOCIAUX:
+            return t
+        print("Choisissez l'un des quatre taux proposés (sans le signe %).")
+
+
+def afficher_prelevements_sociaux(nb_declarants):
+    if choix("\nAfficher aussi les prélèvements sociaux par déclarant ?", ("o", "n")) == "n":
+        return
+    print("\nPRÉLÈVEMENTS SOCIAUX — ESTIMATION MENSUELLE MOYENNE 2027")
+    print("Saisissez les pensions BRUTES annuelles 2027 (estimées si nécessaire),")
+    print("avant toute retenue sociale ou fiscale, et le taux CSG prévu.")
+    print("Le taux doit être vérifié sur le bulletin de pension / auprès de la caisse.")
+    print("Si vous utilisez le taux 2026, supposez qu'il reste inchangé en 2027.")
+    print("Si vous ne connaissez pas le taux, ne validez pas cette option.")
+    noms = ("CSG déductible", "CSG non déductible", "CRDS", "CASA")
+    for n in range(1, nb_declarants + 1):
+        print(f"\n--- Déclarant {n} ---")
+        brut = saisir_montant("Pensions annuelles brutes 2027", 0)
+        taux_csg = saisir_taux_csg() if brut else "0"
+        taux, mensuels = prelevements_sociaux(brut, taux_csg)
+        print(f"\nPension brute annuelle : {euros(brut, centimes=True)}")
+        print(f"Pension brute mensuelle moyenne : {euros(brut / 12, centimes=True)}")
+        print("Retenue".ljust(25) + "Taux".rjust(10) + "Moyenne / mois".rjust(20))
+        print("-" * 55)
+        for nom, t, montant in zip(noms, taux, mensuels):
+            print(nom.ljust(25) + (str(t).replace(".", ",") + " %").rjust(10)
+                  + euros(montant, centimes=True).rjust(20))
+        csg = mensuels[0] + mensuels[1]
+        print("Total CSG (sous-total)".ljust(25)
+              + (str(taux[0] + taux[1]).replace(".", ",") + " %").rjust(10)
+              + euros(csg, centimes=True).rjust(20))
+        print("TOTAL des 4 retenues".ljust(25)
+              + (str(sum(taux)).replace(".", ",") + " %").rjust(10)
+              + euros(sum(mensuels), centimes=True).rjust(20))
+        print("Total annuel estimé :", euros(brut * sum(taux) / 100, centimes=True))
+    print("\nMoyennes annuelles divisées par 12, non des retenues réelles mois par mois.")
+    print("Hors cotisations maladie spécifiques et autres retenues.")
+    print("Ces montants ne sont PAS déduits à nouveau du revenu net imposable.")
+    print("Les totaux sont calculés avant arrondi ; un écart d'un centime est possible.")
+
+
 def main():
     print("\nSIMULATEUR FISCAL — IMPÔT 2027 SUR LES REVENUS 2026")
     print(VERSION)
     print("Outil indépendant, non officiel. Aucune donnée transmise ni enregistrée.")
-    print("Calcul de l'impôt sur le revenu, pas des cotisations sociales.")
+    print("Calcul de l’impôt sur le revenu et estimation facultative des prélèvements sociaux.")
     print("Pensions ordinaires, France métropolitaine, situation familiale stable,")
     print("quotient familial ordinaire. Cas particuliers : consulter le README.")
     if choix("Souhaitez-vous poursuivre cette simulation provisoire ?", ("o", "n")) == "n":
@@ -267,6 +402,7 @@ def main():
         avance = saisir_montant("Avances de réductions/crédits reçues en 2027", 0)
     foyer = Foyer(pensions, couple, parts, int(age), autres, charges, reductions, credits)
     afficher(foyer, protection, pas, avance)
+    afficher_prelevements_sociaux(nb)
 
 
 class Tests(unittest.TestCase):
@@ -338,6 +474,44 @@ class Tests(unittest.TestCase):
         self.assertEqual(calcul(f, REGLES_2027_PROJET).impot_net, 0)
         f = self.foyer((22855,), reductions=D(622))
         self.assertEqual(calcul(f, REGLES_2027_PROJET).impot_net, 61)
+
+    def test_detail_tranches(self):
+        q, lignes = detail_tranches(D(65000), D(2), REGLES_2027_PROJET)
+        self.assertEqual(q, D(32500))
+        self.assertEqual([x[3] for x in lignes], list(map(D, (11855, 18375, 2270, 0, 0))))
+        self.assertEqual(sum(x[4] for x in lignes) * 2, D("5404.50"))
+        self.assertEqual(taux_marginal(lignes), D("0.30"))
+
+    def test_detail_seuil_exact(self):
+        _, lignes = detail_tranches(D(30230), D(1), REGLES_2027_PROJET)
+        self.assertEqual(taux_marginal(lignes), D("0.11"))
+
+    def test_detail_revenu_nul(self):
+        _, lignes = detail_tranches(ZERO, D(1), REGLES_2027_PROJET)
+        self.assertEqual(taux_marginal(lignes), ZERO)
+        self.assertEqual(sum(x[4] for x in lignes), ZERO)
+
+    def test_sociaux_taux_normal(self):
+        taux, montants = prelevements_sociaux(D(36000), "8.3")
+        self.assertEqual(taux, tuple(map(D, ("5.9", "2.4", "0.5", "0.3"))))
+        self.assertEqual(montants, tuple(map(D, ("177", "72", "15", "9"))))
+        self.assertEqual(sum(montants), D(273))
+
+    def test_sociaux_taux_median(self):
+        _, montants = prelevements_sociaux(D(24000), "6.6")
+        self.assertEqual(montants, tuple(map(D, ("84", "48", "10", "6"))))
+
+    def test_sociaux_taux_reduit(self):
+        _, montants = prelevements_sociaux(D(12000), "3.8")
+        self.assertEqual(montants, tuple(map(D, ("38", "0", "5", "0"))))
+
+    def test_sociaux_exonere(self):
+        _, montants = prelevements_sociaux(D(12000), "0")
+        self.assertEqual(sum(montants), ZERO)
+
+    def test_sociaux_brut_invalide(self):
+        with self.assertRaises(ValueError):
+            prelevements_sociaux(D(-1), "8.3")
 
     def test_impact_monotone(self):
         for p in range(0, 100001, 1000):
